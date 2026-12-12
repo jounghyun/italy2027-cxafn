@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>스트리트뷰 자동 경로 재생 - 개선문 → 에펠탑</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,"Malgun Gothic",sans-serif}
+  #pano{position:absolute;inset:0}
+  #mini{position:absolute;right:12px;bottom:92px;width:260px;height:200px;border:2px solid #fff;border-radius:8px;overflow:hidden;z-index:5;display:none}
+  #bar{position:absolute;left:0;right:0;bottom:0;z-index:6;background:rgba(0,0,0,.78);padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+  #bar input[type=text],#bar input[type=password]{background:#222;color:#fff;border:1px solid #555;border-radius:6px;padding:6px 8px;min-width:150px}
+  #bar button{background:#2b7cff;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font-size:14px}
+  #bar button.sub{background:#444}
+  #bar label{font-size:12px;color:#bbb}
+  #status{font-size:12px;color:#ffd166;flex-basis:100%}
+  #prog{flex:1;min-width:160px}
+  #setup{position:absolute;inset:0;z-index:10;background:#111;display:flex;align-items:center;justify-content:center}
+  #setup .card{max-width:520px;padding:24px;background:#1c1c1c;border-radius:12px;line-height:1.6;font-size:14px}
+  #setup input{width:100%;box-sizing:border-box;margin:8px 0;padding:9px;background:#222;color:#fff;border:1px solid #555;border-radius:6px}
+  #setup button{background:#2b7cff;color:#fff;border:0;border-radius:6px;padding:9px 18px;cursor:pointer;font-size:15px}
+  code{background:#333;padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<div id="setup">
+  <div class="card">
+    <h2 style="margin-top:0">스트리트뷰 자동 경로 재생</h2>
+    <div>Google Maps API 키를 한 번만 넣으면 됩니다 (이 브라우저의 localStorage에만 저장됨).</div>
+    <input id="keyIn" type="password" placeholder="AIza... (Maps JavaScript API 키)">
+    <button id="startBtn">시작</button>
+    <div style="margin-top:14px;color:#aaa;font-size:12px">
+      필요한 것: Google Cloud에서 <b>Maps JavaScript API</b> 활성화 (경로 자동 계산을 쓰려면 <b>Routes API</b> 또는 <b>Directions API</b>도 활성화. 없으면 내장된 개선문→에펠탑 좌표로 대체됩니다).<br>
+      키에 HTTP 리퍼러 제한을 걸었다면 <code>file://</code>로 열 때 막힙니다. 이 폴더에서 <code>python -m http.server 8000</code> 후 <code>http://localhost:8000/streetview-route.html</code>로 열고, 리퍼러에 <code>http://localhost:8000/*</code>를 추가하세요.<br>
+      링크로 바로 재생: <code>?from=출발지&amp;to=도착지&amp;auto=1</code> (키는 저장된 걸 사용)
+    </div>
+  </div>
+</div>
+
+<div id="pano"></div>
+<div id="mini"></div>
+
+<div id="bar">
+  <button id="playBtn">▶ 재생</button>
+  <button id="restartBtn" class="sub">⟲ 처음부터</button>
+  <input id="fromIn" type="text" value="Arc de Triomphe, Paris">
+  <span>→</span>
+  <input id="toIn" type="text" value="Eiffel Tower, Paris">
+  <button id="loadBtn" class="sub">경로 불러오기</button>
+  <label>속도 <input id="speed" type="range" min="1" max="10" value="5"></label>
+  <input id="prog" type="range" min="0" max="0" value="0">
+  <span id="count" style="font-size:12px;color:#bbb"></span>
+  <div id="status"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+
+// 내장 대체 경로 (개선문 → 아브뉘 디에나 → 트로카데로 → 에펠탑, 대략적 좌표)
+const FALLBACK = [
+  [48.873792, 2.295028], [48.871500, 2.294300], [48.868500, 2.293700],
+  [48.864600, 2.293500], [48.863000, 2.292300], [48.861300, 2.291900],
+  [48.859800, 2.292700], [48.858400, 2.294500]
+];
+
+let panorama, svService, miniMap, miniMarker, miniLine;
+let frames = [];          // {pano, lat, lng}
+let idx = 0, timer = null, playing = false;
+
+function setStatus(t){ $('status').textContent = t || ''; }
+
+function loadMaps(key){
+  return new Promise((res, rej) => {
+    if (window.google && google.maps) return res();
+    window.__mapsReady = res;
+    window.gm_authFailure = () => setStatus('API 키 인증 실패: 키/결제/허용 도메인(리퍼러) 설정을 확인하세요.');
+    const s = document.createElement('script');
+    s.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(key) + '&v=weekly&callback=__mapsReady';
+    s.onerror = () => rej(new Error('Maps JavaScript API 로드 실패'));
+    document.head.appendChild(s);
+  });
+}
+
+const toRad = d => d * Math.PI / 180, toDeg = r => r * 180 / Math.PI;
+function dist(a, b){ // m
+  const R = 6371000, dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
+  const x = Math.sin(dLat/2)**2 + Math.cos(toRad(a.lat))*Math.cos(toRad(b.lat))*Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+function heading(a, b){
+  const y = Math.sin(toRad(b.lng - a.lng)) * Math.cos(toRad(b.lat));
+  const x = Math.cos(toRad(a.lat))*Math.sin(toRad(b.lat)) - Math.sin(toRad(a.lat))*Math.cos(toRad(b.lat))*Math.cos(toRad(b.lng - a.lng));
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+function densify(pts, stepM){
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++){
+    const a = pts[i-1], b = pts[i], d = dist(a, b), n = Math.max(1, Math.round(d / stepM));
+    for (let k = 1; k <= n; k++) out.push({lat: a.lat + (b.lat-a.lat)*k/n, lng: a.lng + (b.lng-a.lng)*k/n});
+  }
+  return out;
+}
+const num = v => typeof v === 'function' ? v.call(null) : v;
+
+// 경로 받아오기: Routes API → Directions API → 내장 좌표 순으로 시도
+async function getRoutePath(from, to){
+  try {
+    const { Route } = await google.maps.importLibrary('routes');
+    const { routes } = await Route.computeRoutes({
+      origin: from, destination: to, travelMode: 'WALKING', fields: ['path']
+    });
+    const path = routes && routes[0] && routes[0].path;
+    if (path && path.length > 1){ setStatus('Routes API로 경로 계산됨'); return path.map(p => ({lat: num(p.lat), lng: num(p.lng)})); }
+  } catch (e) { console.warn('Routes API 실패', e); }
+  try {
+    const ds = new google.maps.DirectionsService();
+    const r = await ds.route({origin: from, destination: to, travelMode: google.maps.TravelMode.WALKING});
+    const path = r.routes[0].overview_path;
+    if (path && path.length > 1){ setStatus('Directions API로 경로 계산됨'); return path.map(p => ({lat: p.lat(), lng: p.lng()})); }
+  } catch (e) { console.warn('Directions API 실패', e); }
+  setStatus('경로 API를 쓸 수 없어 내장된 개선문→에펠탑 좌표로 대체했습니다.');
+  return FALLBACK.map(([lat, lng]) => ({lat, lng}));
+}
+
+async function resolvePano(p){
+  try {
+    const r = await svService.getPanorama({
+      location: p, radius: 30, preference: google.maps.StreetViewPreference.NEAREST,
+      sources: [google.maps.StreetViewSource.OUTDOOR]
+    });
+    const ll = r.data.location.latLng;
+    return {pano: r.data.location.pano, lat: ll.lat(), lng: ll.lng()};
+  } catch (e) { return null; }
+}
+
+async function buildRoute(){
+  stop();
+  const from = $('fromIn').value.trim(), to = $('toIn').value.trim();
+  setStatus('경로 계산 중...');
+  const raw = await getRoutePath(from, to);
+  const pts = densify(raw, 10);
+  const total = pts.length;
+  const resolved = new Array(total).fill(null);
+  let done = 0, next = 0;
+  async function worker(){
+    while (next < total){
+      const i = next++;
+      resolved[i] = await resolvePano(pts[i]);
+      done++;
+      if (done % 5 === 0 || done === total) setStatus(`스트리트뷰 파노라마 찾는 중 ${done}/${total}`);
+    }
+  }
+  await Promise.all(Array.from({length: 6}, worker));
+  frames = [];
+  const seen = new Set();
+  for (const f of resolved){
+    if (f && !seen.has(f.pano)){ seen.add(f.pano); frames.push(f); }
+  }
+  if (frames.length < 2){ setStatus('이 경로에서 스트리트뷰를 찾지 못했습니다.'); return; }
+  idx = 0;
+  $('prog').max = frames.length - 1; $('prog').value = 0;
+  drawMini(raw);
+  show(0, true);
+  setStatus(`준비 완료: 파노라마 ${frames.length}개 · 약 ${Math.round(frames.reduce((s,f,i)=>i?s+dist(frames[i-1],f):0,0))}m`);
+  return true;
+}
+
+function drawMini(raw){
+  $('mini').style.display = 'block';
+  if (!miniMap){
+    miniMap = new google.maps.Map($('mini'), {disableDefaultUI: true, zoom: 14, center: raw[0]});
+    miniLine = new google.maps.Polyline({map: miniMap, strokeColor: '#2b7cff', strokeWeight: 4});
+    miniMarker = new google.maps.Marker({map: miniMap});
+  }
+  miniLine.setPath(raw);
+  const b = new google.maps.LatLngBounds(); raw.forEach(p => b.extend(p)); miniMap.fitBounds(b);
+}
+
+let curHeading = null;
+// 진행방향: 현재 지점에서 약 20m 앞 지점을 향하는 방위각 (마지막 지점은 직전 구간 방향)
+function forwardHeading(i){
+  const f = frames[i];
+  for (let j = i + 1; j < frames.length; j++){
+    if (dist(f, frames[j]) >= 20 || j === frames.length - 1) return heading(f, frames[j]);
+  }
+  return i > 0 ? heading(frames[i-1], f) : 0;
+}
+function applyPov(){ if (panorama && curHeading !== null) panorama.setPov({heading: curHeading, pitch: 0}); }
+function show(i, jump){
+  const f = frames[i]; if (!f) return;
+  curHeading = forwardHeading(i);   // 항상 진행방향으로 고정 (보간 없음)
+  panorama.setPano(f.pano);
+  applyPov();
+  if (miniMarker) miniMarker.setPosition({lat: f.lat, lng: f.lng});
+  $('prog').value = i;
+  $('count').textContent = `${i + 1}/${frames.length}`;
+}
+
+function tick(){
+  if (!playing) return;
+  if (idx >= frames.length - 1){ stop(); setStatus('도착! 에펠탑 근처입니다.'); return; }
+  idx++; show(idx);
+  timer = setTimeout(tick, delay());
+}
+const delay = () => 1100 - Number($('speed').value) * 100; // 1~10 → 1000~100ms
+function play(){ if (!frames.length) return; if (idx >= frames.length - 1) { idx = 0; curHeading = null; show(0, true); } playing = true; $('playBtn').textContent = '⏸ 일시정지'; clearTimeout(timer); timer = setTimeout(tick, delay()); }
+function stop(){ playing = false; clearTimeout(timer); $('playBtn').textContent = '▶ 재생'; }
+
+async function start(key){
+  $('setup').style.display = 'none';
+  setStatus('Google Maps 로드 중...');
+  try { await loadMaps(key); } catch (e){ setStatus(e.message); $('setup').style.display = 'flex'; return; }
+  svService = new google.maps.StreetViewService();
+  panorama = new google.maps.StreetViewPanorama($('pano'), {
+    position: {lat: FALLBACK[0][0], lng: FALLBACK[0][1]}, visible: true,
+    addressControl: false, linksControl: false, motionTracking: false, fullscreenControl: false
+  });
+  // 파노라마가 로드되면서 시점이 초기화돼도 다시 진행방향으로 맞춤
+  panorama.addListener('pano_changed', applyPov);
+  panorama.addListener('position_changed', applyPov);
+  if (params.get('from')) $('fromIn').value = params.get('from');
+  if (params.get('to')) $('toIn').value = params.get('to');
+  if (params.get('speed')) $('speed').value = params.get('speed');
+  const ok = await buildRoute();
+  if (ok && params.get('auto') === '1') play();
+}
+
+$('startBtn').onclick = () => {
+  const k = $('keyIn').value.trim(); if (!k) return;
+  localStorage.setItem('gmapsKey', k); start(k);
+};
+$('playBtn').onclick = () => playing ? stop() : play();
+$('restartBtn').onclick = () => { idx = 0; curHeading = null; show(0, true); play(); };
+$('loadBtn').onclick = () => buildRoute();
+$('prog').oninput = e => { idx = Number(e.target.value); show(idx, true); };
+$('speed').oninput = () => { if (playing){ clearTimeout(timer); timer = setTimeout(tick, delay()); } };
+
+const saved = params.get('key') || localStorage.getItem('gmapsKey');
+if (saved){ if (params.get('key')) localStorage.setItem('gmapsKey', params.get('key')); start(saved); }
+</script>
+</body>
+</html>
